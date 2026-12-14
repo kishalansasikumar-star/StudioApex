@@ -1,16 +1,15 @@
-const { getApps, initializeApp } = require("firebase-admin/app");
-const { getFirestore, FieldValue } = require("firebase-admin/firestore");
-const { getStorage } = require("firebase-admin/storage");
-const { onCall, HttpsError } = require("firebase-functions/v2/https");
-const { z } = require("zod");
-const { createHash } = require("node:crypto");
+import "server-only";
+import { FieldValue } from "firebase-admin/firestore";
+import { z } from "zod";
+import { createHash } from "node:crypto";
 
-if (!getApps().length) initializeApp({
-  projectId: "studioapex-37735",
-  storageBucket: "studioapex-37735.firebasestorage.app",
-});
-const db = getFirestore();
-const callableOptions = { enforceAppCheck: process.env.STUDIO_APEX_ENFORCE_APP_CHECK === "true" };
+export class RequestError extends Error {
+  constructor(code, message) {
+    super(message);
+    this.code = code;
+  }
+}
+
 const stamp = () => FieldValue.serverTimestamp();
 const id = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
 const contact = {
@@ -23,13 +22,13 @@ const status = z.enum(["Pending", "Confirmed", "In Progress", "Completed", "Canc
 
 function validate(schema, data) {
   const result = schema.safeParse(data);
-  if (!result.success) throw new HttpsError("invalid-argument", "Check the submitted fields.");
+  if (!result.success) throw new RequestError("invalid-argument", "Check the submitted fields.");
   return result.data;
 }
 
 function requireVerified(request) {
   if (!request.auth?.token.email_verified) {
-    throw new HttpsError("permission-denied", "Sign in with a verified email address.");
+    throw new RequestError("permission-denied", "Sign in with a verified email address.");
   }
   return request.auth.uid;
 }
@@ -37,23 +36,23 @@ function requireVerified(request) {
 function requireAdmin(request) {
   const uid = requireVerified(request);
   if (request.auth.token.role !== "admin") {
-    throw new HttpsError("permission-denied", "Admin access required.");
+    throw new RequestError("permission-denied", "Admin access required.");
   }
   return uid;
 }
 
-async function checkRate(transaction, request, action) {
-  const source = request.rawRequest.ip || "unknown";
+async function checkRate(db, transaction, request, action) {
+  const source = request.ip || "unknown";
   const hour = Math.floor(Date.now() / 3_600_000);
   const hash = createHash("sha256").update(`${action}:${source}:${hour}`).digest("hex");
   const ref = db.collection("submission_limits").doc(hash);
   const snapshot = await transaction.get(ref);
   const count = snapshot.data()?.count ?? 0;
-  if (count >= 15) throw new HttpsError("resource-exhausted", "Please try again later.");
+  if (count >= 15) throw new RequestError("resource-exhausted", "Please try again later.");
   return () => transaction.set(ref, { count: count + 1, expiresAt: new Date((hour + 2) * 3_600_000) });
 }
 
-exports.createBooking = onCall(callableOptions, async (request) => {
+export async function createBooking(db, request) {
   const form = validate(z.strictObject({
     ...contact,
     serviceId: id,
@@ -63,22 +62,22 @@ exports.createBooking = onCall(callableOptions, async (request) => {
   }), request.data);
   const startsAt = new Date(`${form.date}T${form.time}:00+05:30`);
   if (!(startsAt.getTime() > Date.now())) {
-    throw new HttpsError("invalid-argument", "Pick a future date and time in Sri Lanka.");
+    throw new RequestError("invalid-argument", "Pick a future date and time in Sri Lanka.");
   }
   if (startsAt.getMinutes() % 15 !== 0) {
-    throw new HttpsError("invalid-argument", "Choose a time on a 15-minute boundary.");
+    throw new RequestError("invalid-argument", "Choose a time on a 15-minute boundary.");
   }
   const service = db.collection("services").doc(form.serviceId);
   const booking = db.collection("bookings").doc();
   await db.runTransaction(async (transaction) => {
-    const consume = await checkRate(transaction, request, "booking");
+    const consume = await checkRate(db, transaction, request, "booking");
     const serviceData = await transaction.get(service);
     if (serviceData.data()?.published !== true || serviceData.data()?.available !== true) {
-      throw new HttpsError("failed-precondition", "This service is currently unavailable.");
+      throw new RequestError("failed-precondition", "This service is currently unavailable.");
     }
     const duration = serviceData.get("durationMinutes");
     if (!Number.isInteger(duration) || duration < 15 || duration > 480 || duration % 15 !== 0) {
-      throw new HttpsError("failed-precondition", "The studio has to configure the duration for this service.");
+      throw new RequestError("failed-precondition", "The studio has to configure the duration for this service.");
     }
     const slotLength = 15 * 60_000;
     const firstSlot = startsAt.getTime() / slotLength;
@@ -87,7 +86,7 @@ exports.createBooking = onCall(callableOptions, async (request) => {
     );
     const occupied = await transaction.getAll(...slots);
     if (occupied.some((snapshot) => snapshot.exists)) {
-      throw new HttpsError("already-exists", "The studio is already reserved during this time.");
+      throw new RequestError("already-exists", "The studio is already reserved during this time.");
     }
     consume();
     slots.forEach((slot) => transaction.create(slot, { bookingId: booking.id }));
@@ -98,52 +97,34 @@ exports.createBooking = onCall(callableOptions, async (request) => {
     });
   });
   return { id: booking.id };
-});
+}
 
-exports.createEnquiry = onCall(callableOptions, async (request) => {
+export async function createEnquiry(db, request) {
   const form = validate(z.strictObject({ ...contact, message: description.min(5) }), request.data);
   const enquiry = db.collection("enquiries").doc();
   await db.runTransaction(async (transaction) => {
-    const consume = await checkRate(transaction, request, "enquiry");
+    const consume = await checkRate(db, transaction, request, "enquiry");
     consume();
     transaction.create(enquiry, { ...form, uid: request.auth?.uid ?? null, createdAt: stamp() });
   });
   return { id: enquiry.id };
-});
+}
 
-exports.saveProfile = onCall(callableOptions, async (request) => {
-  const uid = requireVerified(request);
-  const profile = validate(z.strictObject({ name: contact.name, phone: contact.phone }), request.data);
-  const ref = db.collection("users").doc(uid);
-  await db.runTransaction(async (transaction) => {
-    const existing = await transaction.get(ref);
-    transaction.set(ref, {
-      ...profile, email: request.auth.token.email, updatedAt: stamp(),
-      ...(existing.exists ? {} : { createdAt: stamp() }),
-    }, { merge: true });
-  });
-});
-
-exports.createOrder = onCall(callableOptions, async (request) => {
+export async function createOrder(db, request) {
   const uid = requireVerified(request);
   const form = validate(z.strictObject({
     ...contact,
     address: description.min(10),
     details: description,
-    referenceFile: id.optional(),
     items: z.array(z.strictObject({ id, quantity: z.number().int().min(1).max(99) })).min(1).max(30),
   }), request.data);
   if (new Set(form.items.map((item) => item.id)).size !== form.items.length) {
-    throw new HttpsError("invalid-argument", "Combine quantities for each product.");
-  }
-  if (form.referenceFile) {
-    const [exists] = await getStorage().bucket().file(`customer-uploads/${uid}/${form.referenceFile}`).exists();
-    if (!exists) throw new HttpsError("invalid-argument", "The reference image could not be found.");
+    throw new RequestError("invalid-argument", "Combine quantities for each product.");
   }
   const refs = form.items.map((item) => db.collection("products").doc(item.id));
   const order = db.collection("orders").doc();
   await db.runTransaction(async (transaction) => {
-    const consume = await checkRate(transaction, request, "order");
+    const consume = await checkRate(db, transaction, request, "order");
     const products = await transaction.getAll(...refs);
     const items = products.map((snapshot, index) => {
       const product = snapshot.data();
@@ -151,7 +132,7 @@ exports.createOrder = onCall(callableOptions, async (request) => {
       if (!product?.published || !product?.available || !Number.isSafeInteger(product.stock) ||
           product.stock < requested.quantity || !Number.isSafeInteger(product.priceMinor) ||
           product.priceMinor < 0 || product.priceMinor > 1000000000) {
-        throw new HttpsError("failed-precondition", "An item is unavailable at the requested quantity.");
+        throw new RequestError("failed-precondition", "An item is unavailable at the requested quantity.");
       }
       return { ...requested, name: product.name, unitPriceMinor: product.priceMinor };
     });
@@ -166,7 +147,7 @@ exports.createOrder = onCall(callableOptions, async (request) => {
     });
   });
   return { id: order.id };
-});
+}
 
 const transitions = {
   Pending: ["Confirmed", "Cancelled"],
@@ -176,19 +157,17 @@ const transitions = {
   Cancelled: [],
 };
 
-exports.saveContent = onCall(callableOptions, async (request) => {
+export async function saveContent(db, request) {
   const adminId = requireAdmin(request);
   const media = z.url().max(1200).refine((value) => {
     const url = new URL(value);
-    const validOrigin = url.origin === "https://firebasestorage.googleapis.com" ||
-      (process.env.FUNCTIONS_EMULATOR === "true" && url.origin === "http://127.0.0.1:9199");
-    return validOrigin && url.pathname.startsWith("/v0/b/studioapex-37735.firebasestorage.app/o/");
+    return url.protocol === "https:" && !url.username && !url.password;
   });
   const input = validate(z.discriminatedUnion("collection", [
     ...["services", "products", "gallery"].map((collection) => z.strictObject({
       id: id.optional(), collection: z.literal(collection),
       name: contact.name, description, category: z.string().trim().max(80),
-      published: z.boolean(), available: z.boolean(), image: media.optional(),
+      published: z.boolean(), available: z.boolean(), image: media.nullable().optional(),
       ...(collection === "products" ? {
         priceMinor: z.number().int().min(0).max(1000000000),
         stock: z.number().int().min(0).max(1000000),
@@ -217,9 +196,9 @@ exports.saveContent = onCall(callableOptions, async (request) => {
     });
   });
   return { id: ref.id };
-});
+}
 
-exports.updateRequest = onCall(callableOptions, async (request) => {
+export async function updateRequest(db, request) {
   const adminId = requireAdmin(request);
   const input = validate(z.strictObject({
     collection: z.enum(["bookings", "orders"]), id, status, notes: description,
@@ -227,10 +206,10 @@ exports.updateRequest = onCall(callableOptions, async (request) => {
   const ref = db.collection(input.collection).doc(input.id);
   await db.runTransaction(async (transaction) => {
     const previous = (await transaction.get(ref)).data();
-    if (!previous) throw new HttpsError("not-found", "Request not found.");
+    if (!previous) throw new RequestError("not-found", "Request not found.");
     const changing = previous.status !== input.status;
     if (changing && !transitions[previous.status]?.includes(input.status)) {
-      throw new HttpsError("failed-precondition", "That status change is unavailable.");
+      throw new RequestError("failed-precondition", "That status change is unavailable.");
     }
     if (changing && input.status === "Cancelled") {
       if (input.collection === "bookings") {
@@ -256,4 +235,4 @@ exports.updateRequest = onCall(callableOptions, async (request) => {
       });
     }
   });
-});
+}

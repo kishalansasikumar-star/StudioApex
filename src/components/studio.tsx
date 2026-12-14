@@ -6,10 +6,9 @@ import {
   createUserWithEmailAndPassword, onIdTokenChanged, sendEmailVerification,
   sendPasswordResetEmail, signInWithEmailAndPassword, signOut, type User,
 } from "firebase/auth";
-import { collection, doc, getCountFromServer, limit, onSnapshot, query, where, type QueryConstraint } from "firebase/firestore";
-import { httpsCallable } from "firebase/functions";
-import { getBlob, getDownloadURL, ref, uploadBytesResumable } from "firebase/storage";
-import { auth, db, functions, storage } from "../lib/firebase/client";
+import { collection, doc, getCountFromServer, limit, onSnapshot, query, runTransaction, serverTimestamp, where, type QueryConstraint } from "firebase/firestore";
+import { getToken } from "firebase/app-check";
+import { appCheck, auth, db } from "../lib/firebase/client";
 
 type Item = {
   id: string; name?: string; category?: string; description?: string; image?: string; published?: boolean;
@@ -17,7 +16,6 @@ type Item = {
   serviceName?: string; date?: string; time?: string; details?: string; address?: string; message?: string;
   hero?: string; tagline?: string; about?: string; founder?: string; location?: string;
   totalMinor?: number; items?: { id: string; name: string; quantity: number }[];
-  referenceFile?: string; uid?: string;
   durationMinutes?: number;
 };
 const business = {
@@ -30,7 +28,15 @@ const business = {
   location: "Veeramunai, Sammanthurai, Sri Lanka – 32200",
 };
 const money = (minor: number) => new Intl.NumberFormat("en-LK", { style: "currency", currency: "LKR" }).format(minor / 100);
-const call = (name: string, data: unknown) => httpsCallable<unknown, { id?: string }>(functions, name)(data);
+async function call(name: string, data: unknown): Promise<{ id?: string }> {
+  const headers = new Headers({ "Content-Type": "application/json" });
+  if (auth.currentUser) headers.set("Authorization", `Bearer ${await auth.currentUser.getIdToken()}`);
+  if (appCheck) headers.set("X-Firebase-AppCheck", (await getToken(appCheck)).token);
+  const response = await fetch(`/api/studio/${name}`, { method: "POST", headers, body: JSON.stringify(data) });
+  const result = await response.json();
+  if (!response.ok) throw new Error(result.message ?? "The request could not be completed.");
+  return result;
+}
 const read = (fields: FormData, key: string) => String(fields.get(key) ?? "").trim();
 const links = [["Home", "/"], ["About", "/about"], ["Services", "/services"], ["Portfolio", "/portfolio"],
   ["Gift Collection", "/gifts"], ["Contact", "/contact"], ["Book Now", "/booking"]];
@@ -79,15 +85,6 @@ function contactData(fields: FormData) {
   return { name: read(fields, "name"), email: read(fields, "email"), phone: read(fields, "phone") };
 }
 
-function imageFile(fields: FormData, key: string) {
-  const file = fields.get(key);
-  if (!(file instanceof File) || !file.size) return undefined;
-  if (!["image/jpeg", "image/png", "image/webp"].includes(file.type) || file.size > 10 * 1024 * 1024) {
-    throw new Error("Select a JPEG, PNG or WebP image up to 10 MB.");
-  }
-  return file;
-}
-
 function Catalog({ name, add, preview = false }: { name: string; add?: (id: string) => void; preview?: boolean }) {
   const { records, message } = useRecords(name, "public");
   const [filter, setFilter] = useState("");
@@ -128,7 +125,7 @@ function Booking() {
   return <Form submit="Request booking" action={async (fields) => {
     const result = await call("createBooking", { ...contactData(fields), serviceId: read(fields, "service"),
       date: read(fields, "date"), time: read(fields, "time"), details: read(fields, "details") });
-    return `Booking requested. Reference ${result.data.id}.`;
+    return `Booking requested. Reference ${result.id}.`;
   }}>
     <label>Service<select name="service">{services.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>
     <div className="fields"><Field label="Preferred date" name="date" type="date" />
@@ -215,7 +212,20 @@ function Profile({ user }: { user: User }) {
   return <>
     <p>{user.email}</p>
     <Form submit="Save profile" action={async (fields) => {
-      await call("saveProfile", { name: read(fields, "name"), phone: read(fields, "phone") }); return "Profile saved.";
+      const name = read(fields, "name");
+      const phone = read(fields, "phone");
+      if (name.length < 2 || name.length > 100 || phone.length < 7 || phone.length > 30 || !user.email) {
+        throw new Error("Check your name and phone number.");
+      }
+      const reference = doc(db, "users", user.uid);
+      await runTransaction(db, async (transaction) => {
+        const current = await transaction.get(reference);
+        transaction.set(reference, {
+          name, phone, email: user.email, updatedAt: serverTimestamp(),
+          ...(current.exists() ? {} : { createdAt: serverTimestamp() }),
+        }, { merge: true });
+      });
+      return "Profile saved.";
     }} key={profile?.id ?? "loading"}><Field label="Name" name="name" value={profile?.name} />
       <Field label="Phone" name="phone" type="tel" value={profile?.phone} /></Form>
     <History name="bookings" uid={user.uid} /><History name="orders" uid={user.uid} />
@@ -227,7 +237,6 @@ function Admin({ name }: { name: string }) {
   const [selectedId, setSelectedId] = useState<string>();
   const selected = records.find((record) => record.id === selectedId);
   const [search, setSearch] = useState("");
-  const [progress, setProgress] = useState<number>();
   const catalogue = ["products", "services", "gallery"].includes(name);
   const requests = name === "bookings" || name === "orders";
   const item = name === "website_settings" ? records.find((record) => record.id === "public") : selected;
@@ -246,14 +255,6 @@ function Admin({ name }: { name: string }) {
       <p>{selected.address} {selected.details} {selected.message}</p>
       {selected.items?.map((line) => <p key={line.id}>{line.name} × {line.quantity}</p>)}
       {selected.totalMinor !== undefined && <p>{money(selected.totalMinor)}</p>}
-      {selected.referenceFile && <Form submit="Download reference image" action={async () => {
-        const blob = await getBlob(ref(storage, `customer-uploads/${selected.uid}/${selected.referenceFile}`), 10 * 1024 * 1024);
-        const url = URL.createObjectURL(blob);
-        const link = document.createElement("a");
-        link.href = url; link.download = "customer-reference"; link.click();
-        window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-        return "Image downloaded.";
-      }} />}
     </article>}
     {requests && selected && <Form key={selected.id} submit="Save status" action={async (fields) => {
       await call("updateRequest", { id: selected.id, collection: name, status: read(fields, "status"), notes: read(fields, "notes") });
@@ -264,19 +265,11 @@ function Admin({ name }: { name: string }) {
       </select></label><label>Internal notes<textarea name="notes" maxLength={2000} /></label>
     </Form>}
     {catalogue && <Form key={item?.id ?? "new"} submit="Save content" action={async (fields) => {
-      const file = imageFile(fields, "image");
-      let image: string | undefined;
-      if (file) {
-        const upload = uploadBytesResumable(ref(storage, `${name}/${crypto.randomUUID()}`), file);
-        upload.on("state_changed", (snapshot) => setProgress(Math.round(snapshot.bytesTransferred / snapshot.totalBytes * 100)));
-        try { image = await getDownloadURL((await upload).ref); }
-        finally { setProgress(undefined); }
-      }
       await call("saveContent", {
         collection: name, ...(item ? { id: item.id } : {}), name: read(fields, "name"),
         description: read(fields, "description"), category: read(fields, "category"),
         published: fields.has("published"), available: fields.has("available"),
-        ...(image ? { image } : {}),
+        image: read(fields, "image") || null,
         ...(name === "products" ? { priceMinor: Math.round(Number(fields.get("price")) * 100), stock: Number(fields.get("stock")) } : {}),
         ...(name === "services" ? { durationMinutes: Number(fields.get("duration")) } : {}),
       });
@@ -291,8 +284,7 @@ function Admin({ name }: { name: string }) {
       {name === "services" && <label>Booking duration in minutes
         <input required type="number" name="duration" min="15" max="480" step="15" defaultValue={item?.durationMinutes} />
       </label>}
-      <label>Image<input name="image" type="file" accept="image/jpeg,image/png,image/webp" /></label>
-      {progress !== undefined && <progress max={100} value={progress} />}
+      <label>Image URL<input name="image" type="url" defaultValue={item?.image ?? ""} /></label>
       <label className="check"><input type="checkbox" name="published" defaultChecked={item?.published} /> Published</label>
       <label className="check"><input type="checkbox" name="available" defaultChecked={item?.available} /> Available</label>
     </Form>}
@@ -377,21 +369,14 @@ export function Studio({ route }: { route: string }) {
             })}>−</button><button aria-label="Increase quantity" onClick={() => add(id)}>+</button>
           </div>)}
           {cartCount > 0 && (user?.emailVerified ? <Form submit="Request order" action={async (fields) => {
-            const file = imageFile(fields, "reference");
-            const referenceFile = file ? crypto.randomUUID() : undefined;
-            if (file && referenceFile) {
-              await uploadBytesResumable(ref(storage, `customer-uploads/${user.uid}/${referenceFile}`), file);
-            }
             const result = await call("createOrder", {
               ...contactData(fields), address: read(fields, "address"), details: read(fields, "details"),
               items: Object.entries(cart).map(([id, quantity]) => ({ id, quantity })),
-              ...(referenceFile ? { referenceFile } : {}),
             });
-            setOrderMessage(`Order requested. Reference ${result.data.id}.`);
+            setOrderMessage(`Order requested. Reference ${result.id}.`);
             setCart({}); return "";
           }}><ContactFields /><label>Delivery address<textarea name="address" required minLength={10} /></label>
             <label>Personalisation instructions<textarea name="details" /></label>
-            <label>Reference image (optional)<input type="file" name="reference" accept="image/jpeg,image/png,image/webp" /></label>
           </Form> : <Link href="/account">Sign in with a verified email to order ↗</Link>)}
         </>}
         {route === "account" && (user === undefined ? <p>Checking session…</p> : <Account user={user} />)}

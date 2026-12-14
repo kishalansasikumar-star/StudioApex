@@ -16,6 +16,20 @@ service cloud.firestore {
     }
     match /users/{uid} {
       allow read: if owner(uid) || admin();
+      function validProfile() {
+        return owner(uid) && request.auth.token.email_verified == true &&
+          request.resource.data.email == request.auth.token.email &&
+          request.resource.data.name is string && request.resource.data.name.size() >= 2 &&
+          request.resource.data.name.size() <= 100 &&
+          request.resource.data.phone is string && request.resource.data.phone.size() >= 7 &&
+          request.resource.data.phone.size() <= 30 &&
+          request.resource.data.updatedAt == request.time;
+      }
+      allow create: if validProfile() &&
+        request.resource.data.keys().hasOnly(['name', 'phone', 'email', 'createdAt', 'updatedAt']) &&
+        request.resource.data.createdAt == request.time;
+      allow update: if validProfile() &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name', 'phone', 'email', 'updatedAt']);
     }
     match /bookings/{id} {
       allow read: if admin() || owner(resource.data.uid);
