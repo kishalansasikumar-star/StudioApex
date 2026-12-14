@@ -1,11 +1,16 @@
 const { getApps, initializeApp } = require("firebase-admin/app");
 const { getFirestore, FieldValue } = require("firebase-admin/firestore");
+const { getStorage } = require("firebase-admin/storage");
 const { onCall, HttpsError } = require("firebase-functions/v2/https");
 const { z } = require("zod");
 const { createHash } = require("node:crypto");
 
-if (!getApps().length) initializeApp({ projectId: "studioapex-37735" });
+if (!getApps().length) initializeApp({
+  projectId: "studioapex-37735",
+  storageBucket: "studioapex-37735.firebasestorage.app",
+});
 const db = getFirestore();
+const callableOptions = { enforceAppCheck: process.env.STUDIO_APEX_ENFORCE_APP_CHECK === "true" };
 const stamp = () => FieldValue.serverTimestamp();
 const id = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
 const contact = {
@@ -48,7 +53,7 @@ async function checkRate(transaction, request, action) {
   return () => transaction.set(ref, { count: count + 1, expiresAt: new Date((hour + 2) * 3_600_000) });
 }
 
-exports.createBooking = onCall(async (request) => {
+exports.createBooking = onCall(callableOptions, async (request) => {
   const form = validate(z.strictObject({
     ...contact,
     serviceId: id,
@@ -60,27 +65,42 @@ exports.createBooking = onCall(async (request) => {
   if (!(startsAt.getTime() > Date.now())) {
     throw new HttpsError("invalid-argument", "Pick a future date and time in Sri Lanka.");
   }
+  if (startsAt.getMinutes() % 15 !== 0) {
+    throw new HttpsError("invalid-argument", "Choose a time on a 15-minute boundary.");
+  }
   const service = db.collection("services").doc(form.serviceId);
-  const slot = db.collection("booking_slots").doc(`${form.date}_${form.time.replace(":", "")}`);
   const booking = db.collection("bookings").doc();
   await db.runTransaction(async (transaction) => {
     const consume = await checkRate(transaction, request, "booking");
-    const [serviceData, occupied] = await transaction.getAll(service, slot);
+    const serviceData = await transaction.get(service);
     if (serviceData.data()?.published !== true || serviceData.data()?.available !== true) {
       throw new HttpsError("failed-precondition", "This service is currently unavailable.");
     }
-    if (occupied.exists) throw new HttpsError("already-exists", "This time has been requested already.");
+    const duration = serviceData.get("durationMinutes");
+    if (!Number.isInteger(duration) || duration < 15 || duration > 480 || duration % 15 !== 0) {
+      throw new HttpsError("failed-precondition", "The studio has to configure the duration for this service.");
+    }
+    const slotLength = 15 * 60_000;
+    const firstSlot = startsAt.getTime() / slotLength;
+    const slots = Array.from({ length: duration / 15 }, (_, index) =>
+      db.collection("booking_slots").doc(String(firstSlot + index)),
+    );
+    const occupied = await transaction.getAll(...slots);
+    if (occupied.some((snapshot) => snapshot.exists)) {
+      throw new HttpsError("already-exists", "The studio is already reserved during this time.");
+    }
     consume();
-    transaction.create(slot, { bookingId: booking.id });
+    slots.forEach((slot) => transaction.create(slot, { bookingId: booking.id }));
     transaction.create(booking, {
-      ...form, serviceName: serviceData.get("name"), startsAt, slotId: slot.id,
+      ...form, serviceName: serviceData.get("name"), startsAt,
+      endsAt: new Date(startsAt.getTime() + duration * 60_000), slotIds: slots.map((slot) => slot.id),
       status: "Pending", uid: request.auth?.uid ?? null, createdAt: stamp(), updatedAt: stamp(),
     });
   });
   return { id: booking.id };
 });
 
-exports.createEnquiry = onCall(async (request) => {
+exports.createEnquiry = onCall(callableOptions, async (request) => {
   const form = validate(z.strictObject({ ...contact, message: description.min(5) }), request.data);
   const enquiry = db.collection("enquiries").doc();
   await db.runTransaction(async (transaction) => {
@@ -91,7 +111,7 @@ exports.createEnquiry = onCall(async (request) => {
   return { id: enquiry.id };
 });
 
-exports.saveProfile = onCall(async (request) => {
+exports.saveProfile = onCall(callableOptions, async (request) => {
   const uid = requireVerified(request);
   const profile = validate(z.strictObject({ name: contact.name, phone: contact.phone }), request.data);
   const ref = db.collection("users").doc(uid);
@@ -104,16 +124,21 @@ exports.saveProfile = onCall(async (request) => {
   });
 });
 
-exports.createOrder = onCall(async (request) => {
+exports.createOrder = onCall(callableOptions, async (request) => {
   const uid = requireVerified(request);
   const form = validate(z.strictObject({
     ...contact,
     address: description.min(10),
     details: description,
+    referenceFile: id.optional(),
     items: z.array(z.strictObject({ id, quantity: z.number().int().min(1).max(99) })).min(1).max(30),
   }), request.data);
   if (new Set(form.items.map((item) => item.id)).size !== form.items.length) {
     throw new HttpsError("invalid-argument", "Combine quantities for each product.");
+  }
+  if (form.referenceFile) {
+    const [exists] = await getStorage().bucket().file(`customer-uploads/${uid}/${form.referenceFile}`).exists();
+    if (!exists) throw new HttpsError("invalid-argument", "The reference image could not be found.");
   }
   const refs = form.items.map((item) => db.collection("products").doc(item.id));
   const order = db.collection("orders").doc();
@@ -151,11 +176,14 @@ const transitions = {
   Cancelled: [],
 };
 
-exports.saveContent = onCall(async (request) => {
+exports.saveContent = onCall(callableOptions, async (request) => {
   const adminId = requireAdmin(request);
-  const media = z.url().max(1200).refine((value) => value.startsWith(
-    "https://firebasestorage.googleapis.com/v0/b/studioapex-37735.firebasestorage.app/o/",
-  ));
+  const media = z.url().max(1200).refine((value) => {
+    const url = new URL(value);
+    const validOrigin = url.origin === "https://firebasestorage.googleapis.com" ||
+      (process.env.FUNCTIONS_EMULATOR === "true" && url.origin === "http://127.0.0.1:9199");
+    return validOrigin && url.pathname.startsWith("/v0/b/studioapex-37735.firebasestorage.app/o/");
+  });
   const input = validate(z.discriminatedUnion("collection", [
     ...["services", "products", "gallery"].map((collection) => z.strictObject({
       id: id.optional(), collection: z.literal(collection),
@@ -164,6 +192,9 @@ exports.saveContent = onCall(async (request) => {
       ...(collection === "products" ? {
         priceMinor: z.number().int().min(0).max(1000000000),
         stock: z.number().int().min(0).max(1000000),
+      } : {}),
+      ...(collection === "services" ? {
+        durationMinutes: z.number().int().min(15).max(480).multipleOf(15),
       } : {}),
     })),
     z.strictObject({
@@ -188,7 +219,7 @@ exports.saveContent = onCall(async (request) => {
   return { id: ref.id };
 });
 
-exports.updateRequest = onCall(async (request) => {
+exports.updateRequest = onCall(callableOptions, async (request) => {
   const adminId = requireAdmin(request);
   const input = validate(z.strictObject({
     collection: z.enum(["bookings", "orders"]), id, status, notes: description,
@@ -203,7 +234,8 @@ exports.updateRequest = onCall(async (request) => {
     }
     if (changing && input.status === "Cancelled") {
       if (input.collection === "bookings") {
-        transaction.delete(db.collection("booking_slots").doc(previous.slotId));
+        const slotIds = previous.slotIds ?? (previous.slotId ? [previous.slotId] : []);
+        slotIds.forEach((slotId) => transaction.delete(db.collection("booking_slots").doc(slotId)));
       } else {
         const products = await transaction.getAll(...previous.items.map((item) => db.collection("products").doc(item.id)));
         products.forEach((product, index) => {

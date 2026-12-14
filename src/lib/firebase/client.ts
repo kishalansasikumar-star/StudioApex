@@ -2,10 +2,11 @@
 
 import { getApp, getApps, initializeApp } from "firebase/app";
 import type { Analytics } from "firebase/analytics";
-import { getAuth } from "firebase/auth";
-import { getFirestore } from "firebase/firestore";
-import { getFunctions } from "firebase/functions";
-import { getStorage } from "firebase/storage";
+import { initializeAppCheck, ReCaptchaEnterpriseProvider } from "firebase/app-check";
+import { connectAuthEmulator, getAuth } from "firebase/auth";
+import { connectFirestoreEmulator, getFirestore } from "firebase/firestore";
+import { connectFunctionsEmulator, getFunctions } from "firebase/functions";
+import { connectStorageEmulator, getStorage } from "firebase/storage";
 
 const config = {
   apiKey: process.env.NEXT_PUBLIC_FIREBASE_API_KEY,
@@ -35,13 +36,39 @@ if (app.options.projectId !== config.projectId || app.options.appId !== config.a
   throw new Error("The default Firebase app is configured for a different registration.");
 }
 
+const emulated = process.env.NODE_ENV === "development" &&
+  process.env.NEXT_PUBLIC_FIREBASE_EMULATORS === "true";
+const connectedApps = globalThis as typeof globalThis & {
+  studioApexEmulatorApps?: WeakSet<object>;
+  studioApexAppCheckApps?: WeakSet<object>;
+};
+const siteKey = process.env.NEXT_PUBLIC_FIREBASE_APP_CHECK_SITE_KEY;
+if (typeof window !== "undefined" && !emulated && siteKey) {
+  const connected = connectedApps.studioApexAppCheckApps ??= new WeakSet();
+  if (!connected.has(app)) {
+    initializeAppCheck(app, { provider: new ReCaptchaEnterpriseProvider(siteKey), isTokenAutoRefreshEnabled: true });
+    connected.add(app);
+  }
+}
+
 export const auth = getAuth(app);
 export const db = getFirestore(app);
 export const storage = getStorage(app);
 export const functions = getFunctions(app);
 
+if (emulated) {
+  const connected = connectedApps.studioApexEmulatorApps ??= new WeakSet();
+  if (!connected.has(app)) {
+    connectAuthEmulator(auth, "http://127.0.0.1:9099");
+    connectFirestoreEmulator(db, "127.0.0.1", 8080);
+    connectFunctionsEmulator(functions, "127.0.0.1", 5001);
+    connectStorageEmulator(storage, "127.0.0.1", 9199);
+    connected.add(app);
+  }
+}
+
 async function initializeAnalytics(): Promise<Analytics | null> {
-  if (typeof window === "undefined" || !config.measurementId) return null;
+  if (typeof window === "undefined" || !config.measurementId || emulated) return null;
 
   try {
     const { getAnalytics, isSupported } = await import("firebase/analytics");
