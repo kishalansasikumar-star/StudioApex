@@ -1,0 +1,33 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function admin() {
+      return request.auth != null && request.auth.token.email_verified == true &&
+        request.auth.token.role == 'admin';
+    }
+    function owner(uid) {
+      return request.auth != null && request.auth.uid == uid;
+    }
+    function catalog(collection) {
+      return collection in ['services', 'products', 'gallery', 'categories', 'testimonials', 'website_settings'];
+    }
+    match /{collection}/{id} {
+      allow read: if catalog(collection) && (admin() || resource.data.published == true);
+    }
+    match /users/{uid} {
+      allow read: if owner(uid) || admin();
+    }
+    match /bookings/{id} {
+      allow read: if admin() || owner(resource.data.uid);
+    }
+    match /orders/{id} {
+      allow read: if admin() || owner(resource.data.uid);
+    }
+    match /{collection}/{id} {
+      allow read: if collection in ['enquiries', 'activity_logs', 'admins'] && admin();
+    }
+    match /notifications/{id} {
+      allow read: if admin() || owner(resource.data.uid);
+    }
+  }
+}
