@@ -1,37 +1,36 @@
 # Studio APEX Firebase setup
 
-The app uses Firebase project `studioapex-37735` and its existing web registration.
+The site uses Firebase Authentication and the default Firestore database in the existing project `studioapex-37735`. Verified customers can save their own profile directly through Firestore. Bookings, enquiries, orders and admin changes go through the site's Next.js API. Public catalogue images can use hosted HTTPS URLs.
 
-1. Use Node.js 22. Run `npm ci` and `npm --prefix functions ci`.
-2. Use the supplied `.env.local`. For another checkout, copy `.env.example` to `.env.local` and retrieve the web API key with `firebase apps:sdkconfig WEB 1:1083854573609:web:dd13d3227921b6d0de8c38 --project studioapex-37735`.
-3. Run `npm run dev` and open `http://localhost:3000`. The admin interface is at `/admin`.
+## Local setup
 
-## Current project status
+1. Use Node.js 22 and run `npm ci`.
+2. Copy `.env.example` to `.env.local` if needed. Get the existing web API key with `firebase apps:sdkconfig WEB 1:1083854573609:web:dd13d3227921b6d0de8c38 --project studioapex-37735`.
+3. Run `npm run dev` and open `http://localhost:3000`.
 
-| Service | Read-only check |
-| --- | --- |
-| Authentication | Email sign-in is enabled. |
-| Firestore | The default Standard Native database exists. Repository rules were released to it. |
-| Storage | The Firebase Storage API is enabled. Provisioning the default bucket requires Blaze. |
-| Functions | The Cloud Functions API is enabled. Deploying the callables requires Blaze. |
-| Analytics | The web registration contains the expected measurement ID. |
+## Vercel and Firestore
 
-With Blaze active, provision `studioapex-37735.firebasestorage.app` as the default Firebase Storage bucket and deploy Storage rules and Functions.
+Add the Firebase web configuration as Production variables on Vercel. Set `FIREBASE_SERVICE_ACCOUNT_JSON` as a Vercel **Secret** for the server API, using a service account authorised to access Firestore in the existing project. Keep this variable server-side. Local development can instead use Application Default Credentials.
 
-```powershell
-firebase deploy --only storage,functions --project studioapex-37735
-```
+Deploy the repository rules with `firebase deploy --only firestore:rules --project studioapex-37735`. Redeploy Vercel after changing its environment variables.
 
-Register at `/account` using the email address for the first admin, then open the Firebase verification email and follow its link. An operator with Firebase Authentication administrator access can grant the role. For self-service from a trusted terminal, run `node functions/set-admin.js admin@example.com` using Application Default Credentials that can manage Firebase Authentication users in this project. Sign out, then sign in at `/admin` to refresh the role claim. Keep Admin SDK credentials server-side and outside this repository.
+## First admin
 
-Configure bucket CORS for the site origin to support browser downloads of private customer references. The catalogue stays empty until the studio publishes its real services, products and portfolio. The admin sets each service duration. The booking calendar reserves the studio in 15-minute increments in Sri Lanka time.
+Register at `/account` using the email for the first admin and follow the Firebase verification link. An operator with Firebase Authentication administrator access can grant the role using `node scripts/set-admin.cjs admin@example.com` with authorised Application Default Credentials. Sign out and sign in at `/admin` to refresh the claim.
 
 ## App Check
 
-For production App Check, register the existing web app with reCAPTCHA Enterprise and set `NEXT_PUBLIC_FIREBASE_APP_CHECK_SITE_KEY` before building the site. Once valid tokens are observed, set `STUDIO_APEX_ENFORCE_APP_CHECK=true` in the Functions environment and deploy the callables. Firebase Console controls enforcement for Firestore and Storage.
+To use App Check, register the existing web app with reCAPTCHA Enterprise and supply `NEXT_PUBLIC_FIREBASE_APP_CHECK_SITE_KEY` before building. After confirming that valid tokens reach the site, set `STUDIO_APEX_ENFORCE_APP_CHECK=true` for the API. Firebase Console controls enforcement for Firestore.
 
-## Local emulator verification
+## Emulator tests
 
-Start the Authentication, Firestore, Functions and Storage emulators with `firebase emulators:start --only auth,firestore,functions,storage --project studioapex-37735`. Add `NEXT_PUBLIC_FIREBASE_EMULATORS=true` to `.env.local` before starting the development server. The development flag routes all four clients to localhost and disables Analytics for that session.
+Start the Authentication and Firestore emulators with `firebase emulators:start --only auth,firestore --project studioapex-37735`. In a second terminal set the following values and launch the local test site.
 
-With the emulators running, run `node scripts/verify-firebase.cjs` to exercise access rules, overlapping bookings, order totals, stock and reference uploads. The script uses temporary records on local emulator ports.
+```powershell
+$env:NEXT_PUBLIC_FIREBASE_EMULATORS = "true"
+$env:FIREBASE_AUTH_EMULATOR_HOST = "127.0.0.1:9099"
+$env:FIRESTORE_EMULATOR_HOST = "127.0.0.1:8080"
+npm run dev -- --hostname 127.0.0.1 --port 3015
+```
+
+Run `node scripts/verify-firebase.cjs` from a third terminal. Use an emulator-only development session for the test.
