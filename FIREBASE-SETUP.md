@@ -11,18 +11,18 @@ The app uses Firebase project `studioapex-37735` and its existing web registrati
 | Service | Read-only check |
 | --- | --- |
 | Authentication | Email sign-in is enabled. |
-| Firestore | The default Standard Native database exists. |
-| Storage | The Firebase Storage API is disabled and the project has no Cloud Storage buckets. |
-| Functions | The Cloud Functions API is disabled. |
+| Firestore | The default Standard Native database exists. Repository rules were released to it. |
+| Storage | The Firebase Storage API is enabled. Provisioning the default bucket requires Blaze. |
+| Functions | The Cloud Functions API is enabled. Deploying the callables requires Blaze. |
 | Analytics | The web registration contains the expected measurement ID. |
 
-Confirm billing with the project owner, provision Firebase Storage in the existing project and enable the services needed for Cloud Functions. Review the current Firestore rules before replacing them with the repository rules. Cloud Functions deployment requires the Blaze plan.
+With Blaze active, provision `studioapex-37735.firebasestorage.app` as the default Firebase Storage bucket and deploy Storage rules and Functions.
 
 ```powershell
-firebase deploy --only firestore:rules,storage,functions --project studioapex-37735
+firebase deploy --only storage,functions --project studioapex-37735
 ```
 
-Create the first admin as an ordinary Authentication user and verify the email. With an authorised Application Default Credentials identity, run `node functions/set-admin.js admin@example.com`. Sign in again to refresh the role claim. Keep Admin SDK credentials server-side and outside this repository.
+Register at `/account` using the email address for the first admin, then open the Firebase verification email and follow its link. An operator with Firebase Authentication administrator access can grant the role. For self-service from a trusted terminal, run `node functions/set-admin.js admin@example.com` using Application Default Credentials that can manage Firebase Authentication users in this project. Sign out, then sign in at `/admin` to refresh the role claim. Keep Admin SDK credentials server-side and outside this repository.
 
 Configure bucket CORS for the site origin to support browser downloads of private customer references. The catalogue stays empty until the studio publishes its real services, products and portfolio. The admin sets each service duration. The booking calendar reserves the studio in 15-minute increments in Sri Lanka time.
 
